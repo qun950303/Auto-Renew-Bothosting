@@ -371,6 +371,76 @@ def get_expiry_from_dom(sb) -> str:
             pass
     return None
 
+
+# ---- 续期弹窗处理(2026-12-18 手动续期实测流程) ----
+# 账单页点"续期免费套餐" -> 弹窗"续期你的 Free 套餐" -> 弹窗内 Turnstile 通过
+# -> "续期 4 天"按钮由禁用变可用 -> 点击 -> 到期推后 + 约24h冷却。
+DIALOG_STATE_JS = r"""
+var dlg = document.querySelector('div[role="dialog"]');
+if (!dlg) return {open:false, buttons:[], text:'', token:''};
+var btns = [];
+dlg.querySelectorAll('button').forEach(function(b){
+  btns.push({text:(b.innerText||b.textContent||'').trim(),
+             disabled: !!b.disabled || b.getAttribute('aria-disabled')==='true'});
+});
+var inp = dlg.querySelector('input[name="cf-turnstile-response"]');
+return {open:true, buttons:btns, text:(dlg.innerText||'').slice(0,500),
+        token: inp ? (inp.value||'') : ''};
+"""
+DIALOG_CLICK_JS = r"""
+var dlg = document.querySelector('div[role="dialog"]');
+if (!dlg) return '';
+var re = /续期\s*\d+\s*天|Renew\s+\d+\s*days?/i;
+var bs = dlg.querySelectorAll('button');
+for (var i=0;i<bs.length;i++){
+  var t=(bs[i].innerText||bs[i].textContent||'').trim();
+  if (re.test(t) && !bs[i].disabled){ bs[i].click(); return t; }
+}
+return '';
+"""
+
+def dialog_state(sb):
+    st = js(sb, DIALOG_STATE_JS, None)
+    return st if isinstance(st, dict) else {"open": False, "buttons": [], "text": "", "token": ""}
+
+def wait_dialog_open(sb, timeout=30):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st = dialog_state(sb)
+        if st.get("open"):
+            print(f"✅ 续期弹窗已打开: {str(st.get('text',''))[:120]!r}")
+            return st
+        time.sleep(1)
+    print("❌ 等待续期弹窗超时")
+    return None
+
+def click_modal_renew(sb, timeout=150):
+    """等弹窗内 Turnstile 通过、'续期 N 天'按钮可用后点击。返回按钮文案或空串。"""
+    deadline = time.time() + timeout
+    next_ts_click = time.time() + 6
+    while time.time() < deadline:
+        st = dialog_state(sb)
+        if not st.get("open"):
+            time.sleep(1); continue
+        target = None
+        for b in st.get("buttons", []):
+            if re.search(r"续期\s*\d+\s*天|Renew\s+\d+\s*days?", b.get("text",""), re.I):
+                target = b; break
+        if target and not target.get("disabled"):
+            clicked = js(sb, DIALOG_CLICK_JS, "")
+            if clicked:
+                print(f"✅ 已点击弹窗续期按钮: '{clicked}'")
+                return clicked
+        # 按钮仍禁用: 多半等弹窗内 Turnstile。token 只认弹窗内的, 不认登录页残留。
+        if not st.get("token") and time.time() >= next_ts_click:
+            print("🛡️ 弹窗按钮未可用, 点击弹窗内 Turnstile 验证框...")
+            click_turnstile(sb)
+            next_ts_click = time.time() + 12
+        time.sleep(2)
+    print("❌ 弹窗续期按钮在超时内未变为可用")
+    diag_turnstile_dom(sb)
+    return ""
+
 # 主流程
 def main():
     print("#" * 25)
@@ -475,7 +545,7 @@ def main():
 
         # 冷却中: "Renew in HH:MM:SS" / "Renewal cooldown HH:MM:SS" / 中文 "XX后" 等
         COUNTDOWN_RE = re.compile(
-            r"(?:Renew in|Renewal cooldown|可续期|冷却|剩余|还需)[^\d]{0,12}(\d{1,2}:\d{2}:\d{2})",
+            r"(\d{1,2}:\d{2}:\d{2})\s*后可续期|(?:Renew in|Renewal cooldown|可续期|冷却|剩余|还需)[^\d]{0,12}(\d{1,2}:\d{2}:\d{2})",
             re.I,
         )
         ANY_TIME_RE = re.compile(r"(\d{1,2}:\d{2}:\d{2})")
@@ -486,7 +556,7 @@ def main():
                     button_text = sb.get_text(selector)
                     match = COUNTDOWN_RE.search(button_text)
                     if match:
-                        countdown_text = match.group(1)
+                        countdown_text = match.group(1) or match.group(2)
                         print(f"⏳ 续期冷却中, 未到续期时间: '{button_text}'")
                         break
                     if ("续期" in button_text or "Renew" in button_text):
@@ -508,45 +578,27 @@ def main():
             try:
                 sb.sleep(2)
                 sb.click(outer_renew_selector)
-                sb.sleep(15)  # 等待模态框加载，可能因网络因素加载慢
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
                 send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
                 return
 
-            # 处理弹窗中的 Turnstile
-            turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
-            if wait_turnstile_present(sb):
-                turnstile_passed = handle_turnstile(sb)
-                if not turnstile_passed:
-                    print("❌ Turnstile 验证失败，尝试兜底点击...")
-                    try:
-                        sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
-                        sb.sleep(4)
-                        turnstile_passed = bool(turnstile_token(sb))
-                    except Exception as e:
-                        print(f"⚠️ 兜底点击失败: {e}")
-                    # sb.save_screenshot("turnstile_failed.png")
-            else:
-                print("ℹ️ 未检测到 Turnstile")
-
-            if not turnstile_passed:
-                print("❌ Turnstile 验证最终未通过，脚本退出")
-                send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
+            if not wait_dialog_open(sb, timeout=30):
+                send_telegram_message(format_notification("❌ 续期失败", error="续期弹窗未打开"))
                 return
 
-            # 点击续期按钮
-            print("⏳ 等待续期按钮可用并点击...")
-            time.sleep(5) 
+            # 弹窗内 Turnstile 通过后按钮才可用; 等可用再点"续期 N 天"
+            modal_button_clicked = bool(click_modal_renew(sb, timeout=150))
+            if not modal_button_clicked:
+                send_telegram_message(format_notification("❌ 续期失败", error="弹窗验证未通过或续期按钮不可用"))
+                return
 
-            modal_button_clicked = False
-            try:
-                selector = 'div[role="dialog"] button.btn-primary' 
-                sb.click(selector, timeout=8)
-                modal_button_clicked = True
-                print("✅ 已点击续期按钮")
-            except Exception as e:
-                print(f"续期按钮点击失败: {e}")
+            # 等弹窗关闭(续期提交完成信号), 最多30秒
+            for _ in range(30):
+                if not dialog_state(sb).get("open"):
+                    print("✅ 续期弹窗已关闭")
+                    break
+                time.sleep(1)
 
             sb.sleep(5)
             sb.refresh()
@@ -565,7 +617,7 @@ def main():
                 # 兜底: 页面上任意 HH:MM:SS 倒计时
                 new_match = ANY_TIME_RE.search(new_page_text)
             if new_match:
-                new_countdown = new_match.group(1)
+                new_countdown = new_match.group(1) or new_match.group(2)
                 print(f"✅ 续期成功！新的倒计时: {new_countdown}")
                 if new_expiry:
                     print(f"📅 新的到期日期: {new_expiry}")
