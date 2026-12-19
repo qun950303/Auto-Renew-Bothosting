@@ -468,57 +468,63 @@ def main():
 
         login_ok = False
 
-        # 账号密码登录（密码不过期，唯一登录方式；整段兜异常，失败只标记 login_ok=False 走统一失败通知）
-        if EMAIL and PASSWORD:
-            print("🚀 启动浏览器...")
-            try:
-                print(f"🌐 访问 {BASE_URL}/login")
-                sb.open(f"{BASE_URL}/login")
-                sb.wait_for_ready_state_complete()
-                sb.sleep(3)
-                sb.click('button[type="submit"]') # 点击 Continue with email 按钮
-                sb.sleep(12)  # 等待页面加载
-                print(f"📧 填写邮箱...")
-                sb.input('input[type="email"]', EMAIL)
-                sb.sleep(1)
-                print(f"🔑 填写密码...")
-                sb.input('input[type="password"]', PASSWORD)
-                sb.sleep(3)
+        # 账号密码登录（密码不过期，唯一登录方式；Turnstile 时过时不过，整段重试3次）
+        for _login_attempt in range(1, 4):
+          if login_ok:
+            break
+          if _login_attempt > 1:
+            print(f"🔁 登录重试第 {_login_attempt} 次...")
+            sb.sleep(5)
+          if EMAIL and PASSWORD:
+              print("🚀 启动浏览器...")
+              try:
+                  print(f"🌐 访问 {BASE_URL}/login")
+                  sb.open(f"{BASE_URL}/login")
+                  sb.wait_for_ready_state_complete()
+                  sb.sleep(3)
+                  sb.click('button[type="submit"]') # 点击 Continue with email 按钮
+                  sb.sleep(12)  # 等待页面加载
+                  print(f"📧 填写邮箱...")
+                  sb.input('input[type="email"]', EMAIL)
+                  sb.sleep(1)
+                  print(f"🔑 填写密码...")
+                  sb.input('input[type="password"]', PASSWORD)
+                  sb.sleep(3)
 
-                if wait_turnstile_present(sb):
-                    if not handle_turnstile(sb):
-                        print("❌ 登录界面的 Turnstile 验证失败，尝试兜底点击...")
-                        try:
-                            sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
-                            sb.sleep(4)
-                        except Exception as e:
-                            print(f"⚠️ 兜底点击失败: {e}")
-                        # sb.save_screenshot("turnstile_failed.png")
-                else:
-                    print("ℹ️ 未检测到 Turnstile")
-                sb.sleep(1)
-                sb.click('button[type="submit"]') # 点击登录按钮
-                print("🖱️ 提交登录按钮")
-                sb.sleep(6)  # 等待页面加载
-                sb.wait_for_ready_state_complete()
-                sb.open(f"{BASE_URL}/dash/billings")
-                sb.wait_for_ready_state_complete()
-                sb.sleep(3)
-                current_url = sb.get_current_url()
-                current_title = sb.get_title()
-                print(f"📝 当前URL: {current_url}, Title: {current_title}")
+                  if wait_turnstile_present(sb):
+                      if not handle_turnstile(sb):
+                          print("❌ 登录界面的 Turnstile 验证失败，尝试兜底点击...")
+                          try:
+                              sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
+                              sb.sleep(4)
+                          except Exception as e:
+                              print(f"⚠️ 兜底点击失败: {e}")
+                          # sb.save_screenshot("turnstile_failed.png")
+                  else:
+                      print("ℹ️ 未检测到 Turnstile")
+                  sb.sleep(1)
+                  sb.click('button[type="submit"]') # 点击登录按钮
+                  print("🖱️ 提交登录按钮")
+                  sb.sleep(6)  # 等待页面加载
+                  sb.wait_for_ready_state_complete()
+                  sb.open(f"{BASE_URL}/dash/billings")
+                  sb.wait_for_ready_state_complete()
+                  sb.sleep(3)
+                  current_url = sb.get_current_url()
+                  current_title = sb.get_title()
+                  print(f"📝 当前URL: {current_url}, Title: {current_title}")
 
-                if "/dash/billings" in current_url and "/login" not in current_url and "error=" not in current_url:
-                    login_ok = True
-                    print("✅ Password 登录成功,当前已到达账单页")
-                else:
-                    print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
-            except Exception as e:
-                    print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
+                  if "/dash/billings" in current_url and "/login" not in current_url and "error=" not in current_url:
+                      login_ok = True
+                      print("✅ Password 登录成功,当前已到达账单页")
+                  else:
+                      print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
+              except Exception as e:
+                      print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
 
         if not login_ok:
             send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
-            return
+            raise SystemExit(1)
 
         # 提取当前到期日期
         sb.sleep(3)
@@ -581,17 +587,17 @@ def main():
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
                 send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
-                return
+                raise SystemExit(1)
 
             if not wait_dialog_open(sb, timeout=30):
                 send_telegram_message(format_notification("❌ 续期失败", error="续期弹窗未打开"))
-                return
+                raise SystemExit(1)
 
             # 弹窗内 Turnstile 通过后按钮才可用; 等可用再点"续期 N 天"
             modal_button_clicked = bool(click_modal_renew(sb, timeout=150))
             if not modal_button_clicked:
                 send_telegram_message(format_notification("❌ 续期失败", error="弹窗验证未通过或续期按钮不可用"))
-                return
+                raise SystemExit(1)
 
             # 等弹窗关闭(续期提交完成信号), 最多30秒
             for _ in range(30):
