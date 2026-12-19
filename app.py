@@ -232,6 +232,13 @@ def _click_turnstile(sb, locate_timeout=10) -> bool:
         return False
 
 def click_turnstile(sb) -> bool:
+    # 顶级做法: 先用 SeleniumBase 官方 uc_gui_click_captcha (OS级点击+拟人轨迹)
+    try:
+        if hasattr(sb, "uc_gui_click_captcha"):
+            sb.uc_gui_click_captcha()
+            return True
+    except Exception as e:
+        print(f"⚠️ uc_gui_click_captcha 出错: {e}")
     if _click_turnstile(sb):
         return True
     coords = js(sb, TS_COORDS_JS)
@@ -479,7 +486,7 @@ def main():
               print("🚀 启动浏览器...")
               try:
                   print(f"🌐 访问 {BASE_URL}/login")
-                  sb.open(f"{BASE_URL}/login")
+                  sb.uc_open_with_reconnect(f"{BASE_URL}/login", 4) if hasattr(sb, "uc_open_with_reconnect") else sb.open(f"{BASE_URL}/login")
                   sb.wait_for_ready_state_complete()
                   sb.sleep(3)
                   sb.click('button[type="submit"]') # 点击 Continue with email 按钮
@@ -507,7 +514,7 @@ def main():
                   print("🖱️ 提交登录按钮")
                   sb.sleep(6)  # 等待页面加载
                   sb.wait_for_ready_state_complete()
-                  sb.open(f"{BASE_URL}/dash/billings")
+                  sb.uc_open_with_reconnect(f"{BASE_URL}/dash/billings", 4) if hasattr(sb, "uc_open_with_reconnect") else sb.open(f"{BASE_URL}/dash/billings")
                   sb.wait_for_ready_state_complete()
                   sb.sleep(3)
                   current_url = sb.get_current_url()
